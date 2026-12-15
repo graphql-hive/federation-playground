@@ -1,5 +1,3 @@
-export const PACKAGE_NAME = "@theguild/federation-composition"
-
 export type RegistryInfo = {
   latest: string
   versions: VersionEntry[]
@@ -44,9 +42,12 @@ export function compareVersionsDesc(a: string, b: string) {
   return B.pre.localeCompare(A.pre)
 }
 
-export async function fetchRegistryInfo(signal?: AbortSignal): Promise<RegistryInfo> {
+export async function fetchRegistryInfo(
+  packageName: string,
+  signal?: AbortSignal,
+): Promise<RegistryInfo> {
   // Use the abbreviated metadata endpoint for a smaller payload
-  const res = await fetch(`https://registry.npmjs.org/${encodeURIComponent(PACKAGE_NAME)}`, {
+  const res = await fetch(`https://registry.npmjs.org/${encodeURIComponent(packageName)}`, {
     headers: { Accept: "application/vnd.npm.install-v1+json" },
     signal,
   })

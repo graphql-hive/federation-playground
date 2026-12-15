@@ -17,6 +17,8 @@ import type { VersionEntry } from "@/lib/registry"
 import { cn } from "@/lib/utils"
 
 type Props = {
+  /** The npm package the versions belong to. */
+  packageName: string
   value: string | null
   latest: string | null
   versions: VersionEntry[]
@@ -42,6 +44,7 @@ function formatDate(iso: string | null) {
 }
 
 export function VersionSelect({
+  packageName,
   value,
   latest,
   versions,
@@ -81,8 +84,8 @@ export function VersionSelect({
           aria-busy={isSwitching || undefined}
           aria-label={
             isSwitching
-              ? `Loading composition library version ${switchingTo}`
-              : "Select composition library version"
+              ? `Loading ${packageName} version ${switchingTo}`
+              : `Select ${packageName} version`
           }
           className={cn(
             "h-8 gap-2 px-2.5 font-mono text-[11px] transition-colors",
@@ -102,7 +105,10 @@ export function VersionSelect({
           <span className="hidden font-sans text-xs font-medium text-muted-foreground md:inline">
             composition
           </span>
-          <span className={cn("text-foreground", isSwitching && "text-primary")}>
+          <span
+            className={cn("max-w-[9rem] truncate text-foreground", isSwitching && "text-primary")}
+            title={value ? `v${value}` : undefined}
+          >
             {buttonLabel}
           </span>
           {isSwitching ? (
@@ -199,7 +205,7 @@ export function VersionSelect({
                 Include pre-releases
               </label>
               <a
-                href="https://www.npmjs.com/package/@theguild/federation-composition"
+                href={`https://www.npmjs.com/package/${packageName}`}
                 target="_blank"
                 rel="noreferrer noopener"
                 className="text-muted-foreground hover:text-primary hover:underline"
