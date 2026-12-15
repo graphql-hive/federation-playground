@@ -11,6 +11,7 @@ import {
 import {
   Code2,
   GitBranch,
+  GitCompare,
   LayoutList,
   Network,
   ClipboardPaste,
@@ -39,11 +40,22 @@ import {
   runComposition,
   loadComposition,
   isVersionLoaded,
+  type CompositionInput,
   type CompositionOutcome,
 } from "@/lib/compose"
 import { parse as parseGraphQL } from "graphql"
-import { fetchRegistryInfo, type VersionEntry } from "@/lib/registry"
+import { useRegistry } from "@/hooks/use-registry"
+import { CompareBar } from "@/components/compare-bar"
+import { compareOutcomes, libraryLabel, sideStatus, type LibraryRef } from "@/lib/compare"
 import { VersionSelect } from "@/components/version-select"
+import { EngineSelect } from "@/components/engine-select"
+import {
+  DEFAULT_ENGINE,
+  ENGINES,
+  isEngine,
+  versionSettingKey,
+  type Engine,
+} from "@/lib/engines"
 import { parseImportedServices } from "@/lib/import-services"
 import { cn } from "@/lib/utils"
 import {
@@ -149,16 +161,38 @@ export function Playground() {
   // Mobile tab: which panel is visible on small screens
   const [mobileTab, setMobileTab] = useState<"subgraphs" | "editor" | "result">("subgraphs")
 
-  // Library version state
-  const [version, setVersion] = useState<string | null>(null)
-  const [latestVersion, setLatestVersion] = useState<string | null>(null)
-  const [versions, setVersions] = useState<VersionEntry[]>([])
-  const [versionsLoading, setVersionsLoading] = useState(true)
-  const [versionsError, setVersionsError] = useState<string | null>(null)
-  const [registryReloadKey, setRegistryReloadKey] = useState(0)
-  // Tracks the version currently being downloaded (only set when the requested
-  // version isn't already in the runtime module cache).
-  const [switchingVersion, setSwitchingVersion] = useState<string | null>(null)
+  // Composition engine and the selected library version of each engine
+  const [engine, setEngine] = useState<Engine>(DEFAULT_ENGINE)
+  const [versionByEngine, setVersionByEngine] = useState<Record<Engine, string | null>>({
+    js: null,
+    rust: null,
+  })
+  const version = versionByEngine[engine]
+  const setVersion = useCallback(
+    (next: string | null) => setVersionByEngine((prev) => ({ ...prev, [engine]: next })),
+    [engine],
+  )
+  const registry = useRegistry(engine)
+
+  // Optional second library to compare the composition against. `version` is null until the
+  // registry tells us the engine's latest version.
+  const [compareTarget, setCompareTarget] = useState<{
+    engine: Engine
+    version: string | null
+  } | null>(null)
+  const targetRegistry = useRegistry(compareTarget?.engine ?? engine)
+  const [compareOutcome, setCompareOutcome] = useState<CompositionOutcome | null>(null)
+  // Inputs each outcome was composed from: only outcomes of the same inputs are compared.
+  const [outcomeInputs, setOutcomeInputs] = useState<CompositionInput[] | null>(null)
+  const [compareInputs, setCompareInputs] = useState<CompositionInput[] | null>(null)
+  // Bumped to bring the Compare tab to the front.
+  const [compareFocus, setCompareFocus] = useState(0)
+  // Tracks the library currently being downloaded (only set when the requested
+  // engine/version isn't already in the runtime module cache).
+  const [switchingLibrary, setSwitchingLibrary] = useState<{
+    engine: Engine
+    version: string
+  } | null>(null)
   const [pendingImport, setPendingImport] = useState<SharePayload | null>(null)
   const [importDialogOpen, setImportDialogOpen] = useState(false)
 
@@ -169,8 +203,14 @@ export function Playground() {
 
     setSubgraphs(importedSubgraphs)
     setSelectedId(getSelectedIdForImport(importedSubgraphs, payload.selectedIndex))
-    setVersion(payload.compositionVersion)
-    await setSetting("version", payload.compositionVersion)
+    const importedEngine = payload.compositionEngine ?? "js"
+    setEngine(importedEngine)
+    setVersionByEngine((prev) => ({ ...prev, [importedEngine]: payload.compositionVersion }))
+    await setSetting("engine", importedEngine)
+    await setSetting(versionSettingKey(importedEngine), payload.compositionVersion)
+    const importedCompare = payload.compareWith ?? null
+    setCompareTarget(importedCompare)
+    await setSetting("compare", importedCompare)
 
     setPendingImport(null)
   }, [])
@@ -193,15 +233,30 @@ export function Playground() {
             })
           }
 
-          // Load persisted version preference
-          const persistedVersion = await getSetting<string>("version")
+          // Load persisted engine and version preferences
+          const persistedEngine = await getSetting<string>("engine")
+          const persistedCompare = await getSetting<LibraryRef | null>("compare")
+          const persistedVersions: Record<Engine, string | null> = {
+            js: (await getSetting<string>(versionSettingKey("js"))) ?? null,
+            rust: (await getSetting<string>(versionSettingKey("rust"))) ?? null,
+          }
           if (!mounted) return
+          const restorePreferences = () => {
+            if (isEngine(persistedEngine)) setEngine(persistedEngine)
+            if (persistedCompare && isEngine(persistedCompare.engine)) {
+              setCompareTarget(persistedCompare)
+            }
+            setVersionByEngine((prev) => ({
+              js: persistedVersions.js ?? prev.js,
+              rust: persistedVersions.rust ?? prev.rust,
+            }))
+          }
 
           if (sharedPayload) {
             if (hadStoredSubgraphs) {
               setSubgraphs(all)
               setSelectedId(all[0]?.id ?? null)
-              if (persistedVersion) setVersion(persistedVersion)
+              restorePreferences()
               setPendingImport(sharedPayload)
               setImportDialogOpen(true)
             } else {
@@ -215,7 +270,7 @@ export function Playground() {
             }
             setSubgraphs(all)
             setSelectedId(all[0]?.id ?? null)
-            if (persistedVersion) setVersion(persistedVersion)
+            restorePreferences()
           }
         } finally {
           if (mounted) setHydrated(true)
@@ -226,51 +281,50 @@ export function Playground() {
     }
   }, [applyImportedState])
 
-  // Fetch npm registry info
+  // Default each engine to its latest version until one is picked
   useEffect(() => {
-    const ctrl = new AbortController()
-    let mounted = true
-    setVersionsLoading(true)
-    setVersionsError(null)
-    fetchRegistryInfo(ctrl.signal)
-      .then((info) => {
-        if (!mounted) return
-        setVersions(info.versions)
-        setLatestVersion(info.latest || null)
-        // Default to latest if no version is selected yet
-        setVersion((current) => current ?? info.latest ?? info.versions[0]?.version ?? null)
-      })
-      .catch((err) => {
-        if (!mounted) return
-        if ((err as Error).name === "AbortError") return
-        setVersionsError(err instanceof Error ? err.message : String(err))
-      })
-      .finally(() => {
-        if (mounted) setVersionsLoading(false)
-      })
-    return () => {
-      mounted = false
-      ctrl.abort()
-    }
-  }, [registryReloadKey])
+    const latest = registry.latest
+    if (!latest) return
+    setVersionByEngine((prev) => (prev[engine] ? prev : { ...prev, [engine]: latest }))
+  }, [engine, registry.latest])
+  // targetRegistry.latest is only ever the latest of the target's current engine.
+  const targetNeedsVersion = !!compareTarget && !compareTarget.version
+  useEffect(() => {
+    const latest = targetRegistry.latest
+    if (!latest || !targetNeedsVersion) return
+    setCompareTarget((prev) => (prev && !prev.version ? { ...prev, version: latest } : prev))
+  }, [targetRegistry.latest, targetNeedsVersion])
 
-  // Persist version when it changes
+  // Persist engine and version when they change
+  useEffect(() => {
+    if (!hydrated) return
+    void setSetting("engine", engine)
+  }, [hydrated, engine])
   useEffect(() => {
     if (!hydrated || !version) return
-    void setSetting("version", version)
-  }, [hydrated, version])
+    void setSetting(versionSettingKey(engine), version)
+  }, [hydrated, engine, version])
+  useEffect(() => {
+    if (!hydrated) return
+    if (compareTarget && !compareTarget.version) return
+    void setSetting("compare", compareTarget)
+  }, [hydrated, compareTarget])
 
   // Pre-warm the dynamic loader and track switching state when a new version
   // is selected that isn't yet in the cache.
   useEffect(() => {
-    if (!version) return
-    if (isVersionLoaded(version)) {
-      setSwitchingVersion(null)
+    if (!version) {
+      setSwitchingLibrary(null)
       return
     }
-    setSwitchingVersion(version)
+    if (isVersionLoaded(engine, version)) {
+      setSwitchingLibrary(null)
+      return
+    }
+    const library = { engine, version }
+    setSwitchingLibrary(library)
     let cancelled = false
-    loadComposition(version)
+    loadComposition(engine, version)
       .catch(() => {
         /* surfaced via library-error outcome from runComposition */
       })
@@ -278,12 +332,12 @@ export function Playground() {
         if (cancelled) return
         // Only clear if we're still pointing at this version (otherwise a
         // newer switch is in flight and will manage its own state).
-        setSwitchingVersion((curr) => (curr === version ? null : curr))
+        setSwitchingLibrary((curr) => (curr === library ? null : curr))
       })
     return () => {
       cancelled = true
     }
-  }, [version])
+  }, [engine, version])
 
   // Debounced inputs for composition
   const compositionInputs = useMemo(
@@ -311,16 +365,103 @@ export function Playground() {
   useEffect(() => {
     if (!hydrated || !version) return
     let cancelled = false
-    setOutcome((prev) => prev ?? { status: "loading-library", version })
+    setOutcome((prev) => prev ?? { status: "loading-library", engine, version })
     startTransition(() => {
-      runComposition(debouncedInputs, version).then((result) => {
-        if (!cancelled) setOutcome(result)
+      runComposition(debouncedInputs, engine, version).then((result) => {
+        if (cancelled) return
+        setOutcome(result)
+        setOutcomeInputs(debouncedInputs)
       })
     })
     return () => {
       cancelled = true
     }
-  }, [debouncedInputs, hydrated, version])
+  }, [debouncedInputs, hydrated, engine, version])
+
+  // Compose the same inputs with the library being compared against.
+  const compareEngine = compareTarget?.engine ?? null
+  const compareVersion = compareTarget?.version ?? null
+  useEffect(() => {
+    if (!hydrated || !compareEngine || !compareVersion) return
+    let cancelled = false
+    runComposition(debouncedInputs, compareEngine, compareVersion).then((result) => {
+      if (cancelled) return
+      setCompareOutcome(result)
+      setCompareInputs(debouncedInputs)
+    })
+    return () => {
+      cancelled = true
+    }
+  }, [debouncedInputs, hydrated, compareEngine, compareVersion])
+
+  const baseLibrary: LibraryRef | null = useMemo(
+    () => (version ? { engine, version } : null),
+    [engine, version],
+  )
+  const targetLibrary: LibraryRef | null = useMemo(
+    () =>
+      compareEngine && compareVersion ? { engine: compareEngine, version: compareVersion } : null,
+    [compareEngine, compareVersion],
+  )
+
+  // An outcome of the given library (an empty outcome belongs to any library).
+  const isOutcomeOf = (o: CompositionOutcome | null, lib: LibraryRef | null) =>
+    !!o &&
+    (o.status === "empty" || (!!lib && o.engine === lib.engine && o.version === lib.version))
+
+  // Only compare outcomes of the current inputs and the currently selected libraries.
+  const comparison = useMemo(() => {
+    if (!compareTarget) return null
+    // Right after loading, the debounced inputs are still empty while the subgraphs are not:
+    // that is not "nothing to compose" yet.
+    const settling = debouncedInputs.length === 0 && compositionInputs.length > 0
+    const baseCurrent =
+      !settling && outcomeInputs === debouncedInputs && isOutcomeOf(outcome, baseLibrary)
+    const targetCurrent =
+      !settling && compareInputs === debouncedInputs && isOutcomeOf(compareOutcome, targetLibrary)
+    return {
+      result:
+        baseCurrent && targetCurrent
+          ? compareOutcomes(outcome, compareOutcome)
+          : ({ verdict: "pending" } as const),
+      base: baseLibrary,
+      target: targetLibrary,
+      baseStatus: sideStatus(outcome, baseCurrent),
+      targetStatus: sideStatus(compareOutcome, targetCurrent),
+      targetOutcome: targetCurrent ? compareOutcome : null,
+    }
+  }, [
+    compareTarget,
+    outcome,
+    compareOutcome,
+    outcomeInputs,
+    compareInputs,
+    debouncedInputs,
+    compositionInputs,
+    baseLibrary,
+    targetLibrary,
+  ])
+  const targetLoading = !!targetLibrary && !isOutcomeOf(compareOutcome, targetLibrary)
+
+  const startComparing = useCallback(() => {
+    // Default: the latest stable version, or the stable one before it when already on latest.
+    const stable = registry.versions.filter((v) => !v.isPrerelease).map((v) => v.version)
+    let targetVersion: string | null = registry.latest
+    if (version && version === registry.latest) {
+      const idx = stable.indexOf(version)
+      targetVersion = stable[idx + 1] ?? null
+    }
+    setCompareTarget({ engine, version: targetVersion })
+    setMobileTab("result")
+  }, [engine, version, registry.latest, registry.versions])
+
+  const swapComparison = useCallback(() => {
+    if (!compareTarget?.version || !version) return
+    const previousBase = { engine, version }
+    setEngine(compareTarget.engine)
+    setVersionByEngine((prev) => ({ ...prev, [compareTarget.engine]: compareTarget.version }))
+    setCompareTarget(previousBase)
+  }, [compareTarget, engine, version])
 
   const selected = subgraphs.find((s) => s.id === selectedId) ?? null
 
@@ -420,12 +561,16 @@ type Query {
 
   const handleCopyLink = useCallback(async () => {
     try {
-      const payload = createSharePayload({ subgraphs, selectedId, version })
+      const compareWith = targetLibrary
+      const payload = createSharePayload({ subgraphs, selectedId, engine, version, compareWith })
       const shareUrl = createShareUrl(window.location.href, payload)
       await navigator.clipboard.writeText(shareUrl)
       toast({
         title: "Link copied",
-        description: "Shareable playground URL copied to your clipboard.",
+        description:
+          compareWith && baseLibrary
+            ? `The link opens the comparison of ${libraryLabel(baseLibrary)} against ${libraryLabel(compareWith)}.`
+            : "Shareable playground URL copied to your clipboard.",
       })
     } catch (error) {
       toast({
@@ -434,7 +579,7 @@ type Query {
         description: error instanceof Error ? error.message : "Unknown copy error",
       })
     }
-  }, [selectedId, subgraphs, version])
+  }, [selectedId, subgraphs, engine, version, baseLibrary, targetLibrary])
 
   const handleConfirmImport = useCallback(() => {
     if (!pendingImport) {
@@ -485,6 +630,23 @@ type Query {
             <AlertDialogDescription>
               This link contains a shared playground. Importing it will replace the
               subgraphs saved in this browser.
+              {pendingImport?.compareWith && pendingImport.compositionVersion && (
+                <>
+                  {" "}
+                  It compares{" "}
+                  <span className="font-mono text-foreground">
+                    {libraryLabel({
+                      engine: pendingImport.compositionEngine ?? "js",
+                      version: pendingImport.compositionVersion,
+                    })}
+                  </span>{" "}
+                  against{" "}
+                  <span className="font-mono text-foreground">
+                    {libraryLabel(pendingImport.compareWith)}
+                  </span>
+                  .
+                </>
+              )}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
@@ -529,16 +691,34 @@ type Query {
             <Share2 className="h-3.5 w-3.5" />
             Share
           </Button>
+          <EngineSelect value={engine} onChange={setEngine} />
           <VersionSelect
+            packageName={ENGINES[engine].packageName}
             value={version}
-            latest={latestVersion}
-            versions={versions}
-            loading={versionsLoading}
-            error={versionsError}
-            switchingTo={switchingVersion}
+            latest={registry.latest}
+            versions={registry.versions}
+            loading={registry.loading}
+            error={registry.error}
+            switchingTo={switchingLibrary?.engine === engine ? switchingLibrary.version : null}
             onChange={setVersion}
-            onRetry={() => setRegistryReloadKey((n) => n + 1)}
+            onRetry={registry.reload}
           />
+          <Button
+            type="button"
+            variant={compareTarget ? "secondary" : "ghost"}
+            size="sm"
+            onClick={() => (compareTarget ? setCompareTarget(null) : startComparing())}
+            className="h-8 gap-1.5 px-2.5 text-xs"
+            title={
+              compareTarget
+                ? "Stop comparing"
+                : "Compare against another version and see what would break"
+            }
+            aria-pressed={!!compareTarget}
+          >
+            <GitCompare className="h-3.5 w-3.5" />
+            <span className="hidden lg:inline">Compare</span>
+          </Button>
           <AlertDialog>
             <AlertDialogTrigger asChild>
               <Button
@@ -581,6 +761,25 @@ type Query {
         </div>
       </header>
 
+      {hydrated && compareTarget && comparison && (
+        <CompareBar
+          base={baseLibrary}
+          target={compareTarget}
+          targetRegistry={targetRegistry}
+          targetLoading={targetLoading}
+          comparison={comparison.result}
+          baseStatus={comparison.baseStatus}
+          targetStatus={comparison.targetStatus}
+          onChangeTarget={setCompareTarget}
+          onSwap={swapComparison}
+          onClose={() => setCompareTarget(null)}
+          onShowDetails={() => {
+            setCompareFocus((n) => n + 1)
+            setMobileTab("result")
+          }}
+        />
+      )}
+
       {!hydrated ? (
         <div className="flex flex-1 items-center justify-center">
           <Spinner className="text-muted-foreground" />
@@ -598,6 +797,7 @@ type Query {
                 onAdd={handleAdd}
                 onImport={() => void handleImportFromClipboard()}
                 onDelete={handleDelete}
+                engine={engine}
               />
             </ResizablePanel>
 
@@ -618,7 +818,9 @@ type Query {
               <CompositionResult
                 outcome={outcome}
                 pending={pending}
-                switchingVersion={switchingVersion}
+                switchingLibrary={switchingLibrary}
+                comparison={comparison}
+                compareFocus={compareFocus}
               />
             </ResizablePanel>
           </ResizablePanelGroup>
@@ -636,6 +838,7 @@ type Query {
                   onAdd={() => { handleAdd(); setMobileTab("editor") }}
                   onImport={() => void handleImportFromClipboard()}
                   onDelete={handleDelete}
+                  engine={engine}
                 />
               )}
               {mobileTab === "editor" && (
@@ -650,7 +853,9 @@ type Query {
                 <CompositionResult
                   outcome={outcome}
                   pending={pending}
-                  switchingVersion={switchingVersion}
+                  switchingLibrary={switchingLibrary}
+                  comparison={comparison}
+                  compareFocus={compareFocus}
                 />
               )}
             </div>
@@ -702,6 +907,7 @@ function SubgraphSidebar({
   onAdd,
   onImport,
   onDelete,
+  engine,
 }: {
   subgraphs: Subgraph[]
   selectedId: string | null
@@ -710,6 +916,7 @@ function SubgraphSidebar({
   onAdd: () => void
   onImport: () => void
   onDelete: (id: string) => void
+  engine: Engine
 }) {
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -783,7 +990,7 @@ function SubgraphSidebar({
           Powered by GraphQL Hive
         </a>
         <p className="text-[10px] leading-relaxed text-muted-foreground">
-          Composition runs client-side via <span className="font-mono">@theguild/federation-composition</span> on <span className="font-mono">esm.sh</span>. State persisted in IndexedDB.
+          Composition runs client-side via <span className="font-mono">{ENGINES[engine].packageName}</span> from <span className="font-mono">{ENGINES[engine].cdnName}</span>. State persisted in IndexedDB.
         </p>
       </div>
     </div>

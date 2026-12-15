@@ -1,6 +1,8 @@
 "use client"
 
 import type { Subgraph } from "@/lib/db"
+import { isEngine, type Engine } from "@/lib/engines"
+import type { LibraryRef } from "@/lib/compare"
 
 const SHARE_PARAM = "share"
 const SHARE_VERSION = 1
@@ -14,6 +16,10 @@ type ShareSubgraph = {
 export type SharePayload = {
   v: number
   compositionVersion: string | null
+  /** Absent in links created before the Rust engine existed: means "js". */
+  compositionEngine?: Engine
+  /** A second library whose composition is compared against the first one. */
+  compareWith?: LibraryRef | null
   selectedIndex: number | null
   subgraphs: ShareSubgraph[]
 }
@@ -21,17 +27,23 @@ export type SharePayload = {
 export function createSharePayload({
   subgraphs,
   selectedId,
+  engine,
   version,
+  compareWith,
 }: {
   subgraphs: Subgraph[]
   selectedId: string | null
+  engine: Engine
   version: string | null
+  compareWith: LibraryRef | null
 }): SharePayload {
   const selectedIndex = subgraphs.findIndex((subgraph) => subgraph.id === selectedId)
 
   return {
     v: SHARE_VERSION,
     compositionVersion: version,
+    compositionEngine: engine,
+    ...(compareWith ? { compareWith: { engine: compareWith.engine, version: compareWith.version } } : {}),
     selectedIndex: selectedIndex >= 0 ? selectedIndex : null,
     subgraphs: subgraphs.map((subgraph) => ({
       name: subgraph.name,
@@ -105,6 +117,12 @@ function isSharePayload(value: unknown): value is SharePayload {
   return (
     typeof payload.v === "number" &&
     (payload.compositionVersion === null || typeof payload.compositionVersion === "string") &&
+    (payload.compositionEngine === undefined || isEngine(payload.compositionEngine)) &&
+    (payload.compareWith === undefined ||
+      payload.compareWith === null ||
+      (typeof payload.compareWith === "object" &&
+        isEngine(payload.compareWith.engine) &&
+        typeof payload.compareWith.version === "string")) &&
     (payload.selectedIndex === null ||
       (Number.isInteger(payload.selectedIndex) && (payload.selectedIndex ?? 0) >= 0)) &&
     Array.isArray(payload.subgraphs) &&
